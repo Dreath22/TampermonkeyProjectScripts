@@ -8,7 +8,7 @@ Each script lives in its own folder. The folder name describes the project, and 
 
 | Project | What it does | Site |
 | --- | --- | --- |
-| [Udemy Free Coupon Auto-Enroller](./udemy-free-coupon-auto-enroller/) | Opens a Udemy course link and enrolls only when the price is Free or 0. Works on coupon links and plain free-course links. | udemy.com |
+| [Udemy Free Coupon Auto-Enroller](./udemy-free-coupon-auto-enroller/) | Reads StudyBullet pages for Udemy course links and enrolls in each one only when the price is Free or 0. Skips enrolled courses and applies coupon codes on the cart page. | udemy.com, studybullet.com |
 
 ## What is Tampermonkey?
 
