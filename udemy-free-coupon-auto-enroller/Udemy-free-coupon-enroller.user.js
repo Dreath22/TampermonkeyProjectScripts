@@ -398,7 +398,12 @@
         return false;
       }
       const saved = JSON.parse(raw);
-      if (saved && saved.returnUrl && Number.isInteger(saved.idx) && saved.id && saved.token && saved.key && saved.key === udemyItemKey(location.href)) {
+      // The course page can load the cart, checkout or success page again in full.
+      // Keep the queue item when we are still on this course or on a cart/checkout/success page.
+      const sameCourse = !!saved && (saved.key === udemyItemKey(location.href) ||
+        (!!saved.slug && courseSlug() === saved.slug) ||
+        onCartPage() || onCheckoutPage() || onSuccessPage());
+      if (saved && saved.returnUrl && Number.isInteger(saved.idx) && saved.id && saved.token && saved.key && sameCourse) {
         queueState = saved;
       }
     } catch (e) {}
