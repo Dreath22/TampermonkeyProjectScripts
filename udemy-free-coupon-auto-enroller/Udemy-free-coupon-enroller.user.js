@@ -75,6 +75,7 @@
   const SB_QUEUE_CORRUPT_KEY = 'autoEnrollerQueueCorrupt';
   const SB_ABORT_KEY = 'autoEnrollerAbort';
   const UD_OWNED_KEY = 'autoEnrollerCartOwned';
+  const UD_CLEANUP_KEY = 'autoEnrollerCartCleanup';
   const SB_MAX_LIMIT_TRIES = 3;
   const HAS_GM = (typeof GM_getValue === 'function' && typeof GM_setValue === 'function');
 
@@ -305,6 +306,23 @@
 
   function clearCartOwned() {
     try { sessionStorage.removeItem(UD_OWNED_KEY); } catch (e) {}
+  }
+
+  // A paid course is in the cart and must be removed on the cart page.
+  function saveCartCleanup(slug, result) {
+    try { sessionStorage.setItem(UD_CLEANUP_KEY, JSON.stringify({ slug: slug || '', result: result || 'error', at: Date.now() })); } catch (e) {}
+  }
+
+  function loadCartCleanup() {
+    try {
+      const st = JSON.parse(sessionStorage.getItem(UD_CLEANUP_KEY) || 'null');
+      if (st && st.slug && Date.now() - (st.at || 0) < RUN_TTL_MS) return st;
+    } catch (e) {}
+    return null;
+  }
+
+  function clearCartCleanup() {
+    try { sessionStorage.removeItem(UD_CLEANUP_KEY); } catch (e) {}
   }
 
   function markSawCart() {
@@ -885,33 +903,48 @@
     return cartRows().filter(function (r) { return cartRowMatches(r, slug); });
   }
 
+  // Find the Remove control of a cart row or dialog. Udemy may use a text button or an icon button.
+  function findRemoveControl(root) {
+    if (!root) return null;
+    for (const b of root.querySelectorAll('button, [role="button"], a')) {
+      if (!isVisible(b)) continue;
+      const t = label(b).toLowerCase();
+      const meta = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim().toLowerCase();
+      const purpose = (b.getAttribute('data-purpose') || '').toLowerCase();
+      if (/^(remove|delete)( from (cart|your cart))?$/.test(t)) return b;
+      if (/^(remove|delete)( from (cart|your cart))?$/.test(meta)) return b;
+      if (t && t.length <= 24 && /\b(remove|delete)\b/.test(t)) return b;
+      if (meta && meta.length <= 50 && /\b(remove|delete)\b/.test(meta)) return b;
+      if (/remove|delete/.test(purpose)) return b;
+    }
+    for (const b of root.querySelectorAll('[data-purpose*="remove"], [data-purpose*="delete"], button[class*="remove"], [class*="remove-"], [class*="remove_"]')) {
+      if (clickable(b)) return b;
+    }
+    return null;
+  }
+
   // Only remove the cart row of the course this run added, and confirm it is gone.
-  async function removeCartItems() {
-    if (!cartOwned() || !queueState || !queueState.slug) {
+  async function removeCartItems(slugOpt) {
+    const slug = slugOpt || (queueState ? queueState.slug : '');
+    if (!cartOwned() || !slug) {
       log('PROBLEM: This run did not add the cart item, so the cart is left unchanged.');
       return false;
     }
-    const slug = queueState.slug;
     const t0 = Date.now();
     let lastClick = 0;
-    const findRemove = function (root) {
-      for (const b of root.querySelectorAll('button')) {
-        if (!isVisible(b)) continue;
-        if (/^remove$/i.test(label(b))) return b;
-      }
-      return null;
-    };
     while (Date.now() - t0 < 30000) {
-      if (!onCartPage()) return true;
+      if (!onCartPage()) return false;
       if (udemyLimited()) return false;
       const rows = cartTargetRows(slug);
       if (!rows.length) return true;
       let btn = null;
-      const dialog = document.querySelector('[role="dialog"]');
-      if (dialog) btn = findRemove(dialog);
+      for (const d of document.querySelectorAll('[role="dialog"], [aria-modal="true"]')) {
+        btn = findRemoveControl(d);
+        if (btn) break;
+      }
       if (!btn) {
         for (const row of rows) {
-          btn = findRemove(row);
+          btn = findRemoveControl(row);
           if (btn) break;
         }
       }
@@ -929,19 +962,45 @@
     return false;
   }
 
-  async function removeAndSkip(reason) {
+  async function removeAndSkip(reason, result) {
     log('PROBLEM: ' + reason);
     const removed = await removeCartItems();
+    clearAttemptState();
+    clearCouponState();
+    clearSawCart();
+    endRun();
     if (!removed) {
       log('PROBLEM: The paid course may still be in the cart. Check the cart and remove it by hand.');
-      clearAttemptState();
-      clearCouponState();
-      clearSawCart();
-      endRun();
-      if (queueActive()) {
-        await sleep(500);
-        queueReturn('error');
-      }
+    }
+    if (queueActive()) {
+      await sleep(500);
+      queueReturn(removed ? (result || 'notfree') : 'error');
+    }
+  }
+
+  // Remove the paid course that this run added, then continue the queue.
+  async function cleanupFlow(st) {
+    log('Removing the paid course from the cart.');
+    const removed = await removeCartItems(st && st.slug);
+    clearCartCleanup();
+    clearAttemptState();
+    clearCouponState();
+    clearSawCart();
+    endRun();
+    if (!removed) log('PROBLEM: Could not take the paid course out of the cart. Check the cart and remove it by hand.');
+    if (queueActive()) {
+      await sleep(400);
+      queueReturn(removed ? ((st && st.result) || 'notfree') : 'error');
+    }
+  }
+
+  // A checkout failed; go to the cart page to take the paid course out, then continue the queue.
+  async function failCheckout(msg, result) {
+    log('PROBLEM: ' + msg);
+    if (cartOwned() && queueState && queueState.slug) {
+      saveCartCleanup(queueState.slug, result || 'error');
+      log('Going to the cart page to remove the course.');
+      location.href = location.origin + '/cart/';
       return;
     }
     clearAttemptState();
@@ -950,7 +1009,7 @@
     endRun();
     if (queueActive()) {
       await sleep(500);
-      queueReturn('notfree');
+      queueReturn(result || 'error');
     }
   }
 
@@ -980,7 +1039,7 @@
       }
 
       if (clicked && Date.now() - firstClick >= CHECKOUT_TIMEOUT_MS) {
-        fail('The checkout page did not open after clicking "Proceed to Checkout".');
+        await removeAndSkip('The checkout page did not open after clicking "Proceed to Checkout".', 'error');
         return;
       }
 
@@ -1023,7 +1082,7 @@
                 }
                 if (!couponSubmitSince) couponSubmitSince = Date.now();
                 if (Date.now() - couponSubmitSince >= CONTROLS_TIMEOUT_MS) {
-                  fail('The coupon "Apply" button did not appear on the cart page.');
+                  await removeAndSkip('The coupon "Apply" button did not appear on the cart page.', 'error');
                   return;
                 }
                 noteWait('for the coupon "Apply" button.');
@@ -1050,6 +1109,9 @@
               firstClick = Date.now();
               lastClick = firstClick;
               proceed.click();
+            } else if (Date.now() - t0 >= CONTROLS_TIMEOUT_MS) {
+              await removeAndSkip('The cart page has no coupon form.');
+              return;
             } else {
               noteWait('for the coupon form on the cart page.');
             }
@@ -1084,7 +1146,7 @@
         if (clicked) {
           noteWait('for the checkout page.');
         } else if (Date.now() - t0 >= CONTROLS_TIMEOUT_MS) {
-          fail(!proceed ? 'The cart has no "Proceed to Checkout" button.' : 'The cart total did not appear.');
+          await removeAndSkip(!proceed ? 'The cart has no "Proceed to Checkout" button.' : 'The cart total did not appear.', 'error');
           return;
         } else {
           noteWait(!total ? 'for the cart total.' : 'for the "Proceed to Checkout" button.');
@@ -1147,12 +1209,13 @@
       }
       if (!onCheckoutPage() || location.pathname !== startPath) {
         if (enrollStart && enrollmentConfirmed()) finishSuccess();
+        else if (onCartPage() && cartOwned()) await removeAndSkip('Left the checkout page before enrollment finished.');
         else finishLeave();
         return;
       }
 
       if (enrollStart && Date.now() - enrollStart >= ENROLL_TIMEOUT_MS) {
-        fail('Clicked "Enroll now" but enrollment did not finish.');
+        await failCheckout('Clicked "Enroll now" but enrollment did not finish.');
         return;
       }
 
@@ -1171,7 +1234,7 @@
               noteWait('for the checkout total to stop changing.');
             } else if (!btn) {
               if (Date.now() - t0 >= CONTROLS_TIMEOUT_MS) {
-                fail('The checkout page has no "Enroll now" button.');
+                await failCheckout('The checkout page has no "Enroll now" button.');
                 return;
               }
               noteWait('for the "Enroll now" button.');
@@ -1200,7 +1263,7 @@
                   log('Opening the coupon form.');
                   toggle.click();
                 } else if (Date.now() - t0 >= CONTROLS_TIMEOUT_MS) {
-                  fail('The checkout page has no coupon form.');
+                  await failCheckout('The checkout page has no coupon form.', 'notfree');
                   return;
                 } else {
                   noteWait('for the coupon form.');
@@ -1224,7 +1287,7 @@
                 }
                 if (!couponSubmitSince) couponSubmitSince = Date.now();
                 if (Date.now() - couponSubmitSince >= CONTROLS_TIMEOUT_MS) {
-                  fail('The coupon "Apply" button did not appear on the checkout page.');
+                  await failCheckout('The coupon "Apply" button did not appear on the checkout page.');
                   return;
                 }
                 noteWait('for the coupon "Apply" button.');
@@ -1232,7 +1295,7 @@
                 noteWait('for the coupon to update the checkout total. Total: ' + readablePrice(total));
               }
             } else if (Date.now() - couponLastAt >= NOT_FREE_GRACE_MS) {
-              fail('Coupon code "' + couponCode + '" did not make the checkout total Free. Checkout total: ' + readablePrice(total));
+              await failCheckout('Coupon code "' + couponCode + '" did not make the checkout total Free. Checkout total: ' + readablePrice(total), 'notfree');
               return;
             } else {
               noteWait('for the coupon to update the checkout total. Total: ' + readablePrice(total));
@@ -1244,7 +1307,7 @@
           // No coupon code: wait a little, then fail.
           if (!notFreeSince) notFreeSince = Date.now();
           if (Date.now() - notFreeSince >= NOT_FREE_GRACE_MS) {
-            fail('Checkout total is not 0 or Free. Checkout total: ' + readablePrice(total));
+            await failCheckout('Checkout total is not 0 or Free. Checkout total: ' + readablePrice(total), 'notfree');
             return;
           }
           noteWait('for a 0 or Free checkout total. Checkout total: ' + readablePrice(total));
@@ -1253,7 +1316,7 @@
         }
 
         if (Date.now() - t0 >= CONTROLS_TIMEOUT_MS) {
-          fail('The checkout total did not appear.');
+          await failCheckout('The checkout total did not appear.');
           return;
         }
         noteWait('for the checkout total.');
@@ -1264,7 +1327,7 @@
       // Retry only with a current, visible, settled Free total.
       if (!total || !isStrictlyFree(total)) {
         if (total && !isStrictlyFree(total)) {
-          fail('Checkout total is not Free anymore. Checkout total: ' + readablePrice(total));
+          await failCheckout('Checkout total is not Free anymore. Checkout total: ' + readablePrice(total), 'notfree');
           return;
         }
         noteWait('for the checkout total to appear again.');
@@ -1482,7 +1545,7 @@
       if (findAlreadyEnrolled()) { await finishAlreadyEnrolled(); return; }
       if (udemyLimited()) { await udemyLimitPause(); return; }
       if (Date.now() - w0 >= CART_TIMEOUT_MS) {
-        fail('The cart page did not open after clicking "Add to cart".');
+        await failCheckout('The cart page did not open after clicking "Add to cart".');
         return;
       }
       if (Date.now() - lastGo >= GO_TO_CART_RETRY_MS) {
@@ -2804,6 +2867,12 @@
       loadCouponState();
       loadAttemptState();
       if (queueState) loadPriceState();
+      const cleanup = loadCartCleanup();
+      if (cleanup && onCartPage() && cartOwned()) {
+        await cleanupFlow(cleanup);
+        return;
+      }
+      if (cleanup) clearCartCleanup();
       if (freshQueue) resetLog();
       await main();
     } catch (e) {
