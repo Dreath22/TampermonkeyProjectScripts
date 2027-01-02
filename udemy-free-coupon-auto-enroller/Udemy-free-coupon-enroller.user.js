@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Udemy Free Coupon Auto-Enroller
 // @namespace    auto-enroller.udemy
-// @version      4.2
+// @version      4.3
 // @description  Finds Udemy course links on StudyBullet pages and enrolls in each course only when the price is Free or 0. Keeps a small memory of enrolled links so they never run again, orders the queue newest first, reads the StudyBullet pages first, stops the scan when StudyBullet limits requests to process the links found so far, goes back to finish the scan when Udemy limits requests, can use several browser tabs at the same time, remembers checked links across scans, skips courses that are already enrolled, removes cart items that stay paid, tries each link once per run and retries failed links on the next run, waits for a stable price, applies the coupon code on the cart and checkout pages, and treats /cart/success/ as a finished enrollment.
 // @match        https://www.udemy.com/course/*
 // @match        https://www.udemy.com/cart
@@ -10,7 +10,8 @@
 // @match        https://studybullet.com/*
 // @match        https://www.studybullet.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
 // ==/UserScript==
 
 (function () {
@@ -61,6 +62,49 @@
   const UD_QUEUE_STATE_KEY = 'autoEnrollerQueueState';
   const UD_ATTEMPT_KEY = 'autoEnrollerAttempt';
   const UD_COUPON_KEY = 'autoEnrollerCoupon';
+  const UD_TAB_KEY = 'autoEnrollerUdTabId';
+  const UD_CART_LOCK_KEY = 'autoEnrollerCartLock';
+  const UD_COOLDOWN_KEY = 'autoEnrollerUdCooldown';
+  const UD_PRICE_KEY = 'autoEnrollerPaidPrice';
+  const CART_LOCK_TTL_MS = 150000;
+  const SB_DISPATCH_KEY = 'autoEnrollerDispatch';
+  const SB_DISPATCH_GM_KEY = 'autoEnrollerDispatchToken';
+  const SB_LOCK_KEY = 'autoEnrollerLock';
+  const SB_SCAN_LOCK_KEY = 'autoEnrollerScanLock';
+  const SCAN_LOCK_TTL_MS = 120000;
+  const SB_QUEUE_CORRUPT_KEY = 'autoEnrollerQueueCorrupt';
+  const SB_ABORT_KEY = 'autoEnrollerAbort';
+  const UD_OWNED_KEY = 'autoEnrollerCartOwned';
+  const SB_MAX_LIMIT_TRIES = 3;
+  const HAS_GM = (typeof GM_getValue === 'function' && typeof GM_setValue === 'function');
+
+  // Cross-origin storage (Tampermonkey GM storage). Used for the one-use StudyBullet -> Udemy token.
+  function gmGet(key) {
+    try {
+      if (HAS_GM) return GM_getValue(key, '');
+      return localStorage.getItem(key) || '';
+    } catch (e) { return ''; }
+  }
+
+  function gmSet(key, val) {
+    try {
+      if (HAS_GM) GM_setValue(key, val);
+      else localStorage.setItem(key, val);
+    } catch (e) {}
+  }
+
+  // One use random token for the StudyBullet -> Udemy hand off.
+  function makeToken() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 6);
+  }
+
+  // Report a failed storage write once in a while so the problem is visible.
+  let lastSaveProblem = 0;
+  function noteSaveProblem(what, e) {
+    if (Date.now() - lastSaveProblem < 5000) return;
+    lastSaveProblem = Date.now();
+    log('PROBLEM: could not save ' + what + ': ' + (e && e.message ? e.message : String(e)));
+  }
 
   // ---------- Log box ----------
   let lines = [];
@@ -93,6 +137,7 @@
   let autoRetryBox = null;
   let tabsInput = null;
   let limitPauseActive = false;
+  let sbHashBusy = false;
 
   function renderBox() {
     if (!document.body) return;
@@ -162,6 +207,104 @@
 
   function endRun() {
     try { sessionStorage.removeItem(RUN_KEY); } catch (e) {}
+    releaseCartLock();
+    clearPriceState();
+    clearCartOwned();
+  }
+
+  // ---------- Cart lock (one Udemy cart transaction at a time in all tabs) ----------
+  function udTabId() {
+    let id = '';
+    try { id = sessionStorage.getItem(UD_TAB_KEY) || ''; } catch (e) {}
+    if (!id) {
+      id = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      try { sessionStorage.setItem(UD_TAB_KEY, id); } catch (e) {}
+    }
+    return id;
+  }
+
+  function cartLockOwner() {
+    try {
+      const c = JSON.parse(localStorage.getItem(UD_CART_LOCK_KEY) || 'null');
+      if (!c || !c.id) return '';
+      if (Date.now() - (c.at || 0) > CART_LOCK_TTL_MS) return '';
+      return c.id;
+    } catch (e) { return ''; }
+  }
+
+  function holdCartLock() {
+    const me = udTabId();
+    const owner = cartLockOwner();
+    if (owner && owner !== me) return false;
+    try { localStorage.setItem(UD_CART_LOCK_KEY, JSON.stringify({ id: me, at: Date.now() })); } catch (e) {}
+    return true;
+  }
+
+  function releaseCartLock() {
+    try {
+      const c = JSON.parse(localStorage.getItem(UD_CART_LOCK_KEY) || 'null');
+      if (c && c.id === udTabId()) localStorage.removeItem(UD_CART_LOCK_KEY);
+    } catch (e) {}
+  }
+
+  async function waitCartLock() {
+    while (!holdCartLock()) {
+      noteWait('for the other tab to finish its cart.');
+      await sleep(POLL_MS);
+    }
+  }
+
+  function udCooldownLeft() {
+    try {
+      const until = Number(localStorage.getItem(UD_COOLDOWN_KEY) || 0);
+      return until > Date.now() ? until - Date.now() : 0;
+    } catch (e) { return 0; }
+  }
+
+  function setUdCooldown(ms) {
+    try {
+      const until = Date.now() + ms;
+      const cur = Number(localStorage.getItem(UD_COOLDOWN_KEY) || 0);
+      if (until > cur) localStorage.setItem(UD_COOLDOWN_KEY, String(until));
+    } catch (e) {}
+  }
+
+  function clearUdCooldown() {
+    try { localStorage.removeItem(UD_COOLDOWN_KEY); } catch (e) {}
+  }
+
+  // ---------- Paid price memory (survives course -> cart -> checkout -> success) ----------
+  function savePriceState() {
+    try {
+      sessionStorage.setItem(UD_PRICE_KEY, JSON.stringify({ price: lastPaidPrice, id: queueState ? queueState.id : '', at: Date.now() }));
+    } catch (e) {}
+  }
+
+  function loadPriceState() {
+    try {
+      const st = JSON.parse(sessionStorage.getItem(UD_PRICE_KEY) || 'null');
+      if (st && st.price && queueState && st.id === queueState.id && Date.now() - (st.at || 0) < RUN_TTL_MS) {
+        lastPaidPrice = String(st.price);
+      }
+    } catch (e) {}
+  }
+
+  function clearPriceState() {
+    lastPaidPrice = '';
+    try { sessionStorage.removeItem(UD_PRICE_KEY); } catch (e) {}
+  }
+
+  // ---------- Cart ownership (only remove the course this run added) ----------
+  function markCartOwned() {
+    try { sessionStorage.setItem(UD_OWNED_KEY, '1'); } catch (e) {}
+  }
+
+  function cartOwned() {
+    try { return sessionStorage.getItem(UD_OWNED_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  function clearCartOwned() {
+    try { sessionStorage.removeItem(UD_OWNED_KEY); } catch (e) {}
   }
 
   function markSawCart() {
@@ -177,6 +320,21 @@
   }
 
   // ---------- Queue mode (opened from StudyBullet) ----------
+  function udemyItemKey(href) {
+    try {
+      const u = new URL(href);
+      const coupon = (u.searchParams.get('couponCode') || '').trim().toLowerCase();
+      return u.origin + u.pathname.replace(/\/+$/, '').toLowerCase() + (coupon ? '?c=' + coupon : '');
+    } catch (e) { return ''; }
+  }
+
+  function courseSlug() {
+    try {
+      const m = location.pathname.match(/^\/course\/([^/]+)/);
+      return m ? m[1].toLowerCase() : '';
+    } catch (e) { return ''; }
+  }
+
   function readQueueHash() {
     try {
       const raw = (location.hash || '').replace(/^#/, '');
@@ -184,14 +342,33 @@
       const p = new URLSearchParams(raw);
       if (p.get('aeq') !== '1') return null;
       const idx = Number(p.get('i'));
-      if (!Number.isInteger(idx) || idx < 0) return null;
+      const id = p.get('id') || '';
+      const token = p.get('k') || '';
+      const gen = Number(p.get('g') || 0);
+      if (!Number.isInteger(idx) || idx < 0 || !id || !token) return null;
       let returnUrl = 'https://studybullet.com/';
       try {
         const u = new URL(p.get('r') || '');
         if (!SB_HOST_RE.test(u.hostname)) return null;
         returnUrl = u.origin + u.pathname + u.search;
       } catch (e) { return null; }
-      return { idx: idx, returnUrl: returnUrl };
+      if (!HAS_GM) return null;
+      // Validate the one-use token that StudyBullet stored before opening this tab.
+      let disp = null;
+      try { disp = JSON.parse(gmGet(SB_DISPATCH_GM_KEY) || 'null'); } catch (e) { disp = null; }
+      if (!disp || disp.token !== token) return null;
+      if (Date.now() - (disp.at || 0) > RUN_TTL_MS) return null;
+      if (disp.idx !== idx || disp.id !== id || disp.returnUrl !== returnUrl) return null;
+      if (Number(disp.gen || 0) !== gen) return null;
+      if (disp.courseUrl && disp.courseUrl !== location.origin + location.pathname + location.search) return null;
+      gmSet(SB_DISPATCH_GM_KEY, ''); // one use only
+      return {
+        idx: idx, id: id, returnUrl: returnUrl, token: token,
+        key: udemyItemKey(location.href),
+        slug: disp.slug || courseSlug(),
+        title: disp.title ? String(disp.title) : '',
+        gen: gen
+      };
     } catch (e) { return null; }
   }
 
@@ -221,19 +398,24 @@
         return false;
       }
       const saved = JSON.parse(raw);
-      if (saved && saved.returnUrl && Number.isInteger(saved.idx)) queueState = saved;
+      if (saved && saved.returnUrl && Number.isInteger(saved.idx) && saved.id && saved.token && saved.key && saved.key === udemyItemKey(location.href)) {
+        queueState = saved;
+      }
     } catch (e) {}
     return false;
   }
 
   function queueReturn(result) {
     if (!queueState) return;
-    const idx = queueState.idx;
     const base = queueState.returnUrl.split('#')[0];
+    const params = 'aer=' + encodeURIComponent(queueState.id || String(queueState.idx)) + ':' + result +
+      '&k=' + encodeURIComponent(queueState.token || '') +
+      '&g=' + (queueState.gen || 0) +
+      (lastPaidPrice ? '&p=' + encodeURIComponent(lastPaidPrice) : '');
     clearQueueState();
     clearSawCart();
     endRun();
-    location.href = base + '#aer=' + idx + ':' + result + (lastPaidPrice ? '&p=' + encodeURIComponent(lastPaidPrice) : '');
+    location.href = base + '#' + params;
   }
 
   function notePaidPrice(text) {
@@ -241,7 +423,10 @@
     if (!raw || isStrictlyFree(raw)) return;
     const n = parsePriceNumber(raw);
     if (!n) return;
-    if (!lastPaidPrice || n > parsePriceNumber(lastPaidPrice)) lastPaidPrice = raw;
+    if (!lastPaidPrice || n > parsePriceNumber(lastPaidPrice)) {
+      lastPaidPrice = raw;
+      savePriceState();
+    }
   }
 
   // ---------- Udemy rate limit ----------
@@ -268,12 +453,16 @@
     clearCouponState();
     endRun();
     if (queueActive()) {
-      const idx = queueState.idx;
+      setUdCooldown(UD_LIMIT_BACKOFF_MS);
       const base = queueState.returnUrl.split('#')[0];
+      const hash = 'aeb=' + encodeURIComponent(queueState.id || String(queueState.idx)) +
+        '&k=' + encodeURIComponent(queueState.token || '') +
+        '&g=' + (queueState.gen || 0);
       clearQueueState();
       clearSawCart();
+      endRun();
       log('Going back to StudyBullet. The link stays pending.');
-      location.href = base + '#aeb=' + idx;
+      location.href = base + '#' + hash;
       return;
     }
     clearSawCart();
@@ -367,10 +556,25 @@
     const s = String(text || '').replace(/[^\d.,]/g, '');
     if (!s) return 0;
     let clean = s;
-    if (/,\d{2}$/.test(clean) && clean.indexOf('.') === -1) clean = clean.replace(/,/g, '.');
-    else clean = clean.replace(/,/g, '');
+    const lastComma = clean.lastIndexOf(',');
+    const lastDot = clean.lastIndexOf('.');
+    if (lastComma !== -1 && lastDot !== -1) {
+      // The last separator is the decimal mark.
+      if (lastComma > lastDot) clean = clean.replace(/\./g, '').replace(',', '.');
+      else clean = clean.replace(/,/g, '');
+    } else if (lastComma !== -1) {
+      if (/,\d{1,2}$/.test(clean)) clean = clean.replace(/,/g, '.');
+      else clean = clean.replace(/,/g, '');
+    } else if (lastDot !== -1 && /\.\d{3}$/.test(clean)) {
+      clean = clean.replace(/\./g, '');
+    }
     const n = parseFloat(clean);
     return isFinite(n) ? n : 0;
+  }
+
+  function priceCurrency(text) {
+    const m = String(text || '').match(/(US\$|CA\$|AU\$|HK\$|NZ\$|S\$|R\$|[$€£₹₩₽¥₪₫฿₦₱]|\b[A-Z]{3}\b)/);
+    return m ? m[0] : '';
   }
 
   function isStrictlyFree(text) {
@@ -595,6 +799,15 @@
 
   // ---------- Flows ----------
   function finishSuccess() {
+    if (!enrollmentConfirmed()) {
+      log('PROBLEM: Could not confirm the enrollment. Marking this link as an error.');
+      clearAttemptState();
+      clearCouponState();
+      clearSawCart();
+      endRun();
+      if (queueActive()) queueReturn('error');
+      return;
+    }
     log('Transaction successful.');
     clearAttemptState();
     clearCouponState();
@@ -603,16 +816,20 @@
     endRun();
   }
 
+  function enrollmentConfirmed() {
+    return onSuccessPage() || isLearnPage() || !!findAlreadyEnrolled();
+  }
+
   function finishLeave() {
+    const ok = runActive() && enrollmentConfirmed();
     if (queueActive()) {
-      const done = runActive() && (sawCart() || isLearnPage() || onSuccessPage());
-      log(done ? 'Enrollment finished.' : 'PROBLEM: Left the course page before enrollment finished.');
+      log(ok ? 'Enrollment finished.' : 'PROBLEM: Left the course page before enrollment finished.');
       clearAttemptState();
       clearCouponState();
-      queueReturn(done ? 'done' : 'error');
+      queueReturn(ok ? 'done' : 'error');
       return;
     }
-    if (runActive() && sawCart()) log('Enrollment finished.');
+    if (ok) log('Enrollment finished.');
     clearAttemptState();
     clearCouponState();
     clearSawCart();
@@ -637,12 +854,7 @@
       if (udemyLimited()) { await udemyLimitPause(); return; }
       if (location.pathname !== startPath) {
         if (onCartPage() || onCheckoutPage()) return route();
-        log('Enrollment finished.');
-        clearAttemptState();
-        clearCouponState();
-        if (queueActive()) { queueReturn('done'); return; }
-        clearSawCart();
-        endRun();
+        finishLeave();
         return;
       }
       await sleep(POLL_MS);
@@ -650,10 +862,33 @@
     fail('Clicked "Enroll now" but enrollment did not finish.');
   }
 
+  function cartRows() {
+    const all = Array.from(document.querySelectorAll('[class*="shopping-item_"]'));
+    return all.filter(function (el) {
+      return el.getClientRects().length > 0 && !all.some(function (o) { return o !== el && o.contains(el); });
+    });
+  }
+
+  function cartRowMatches(row, slug) {
+    if (!row || !slug) return false;
+    const a = row.querySelector('a[href*="/course/' + slug + '"]');
+    if (a) return true;
+    return (row.innerHTML || '').toLowerCase().indexOf('/course/' + slug) !== -1;
+  }
+
+  function cartTargetRows(slug) {
+    return cartRows().filter(function (r) { return cartRowMatches(r, slug); });
+  }
+
+  // Only remove the cart row of the course this run added, and confirm it is gone.
   async function removeCartItems() {
+    if (!cartOwned() || !queueState || !queueState.slug) {
+      log('PROBLEM: This run did not add the cart item, so the cart is left unchanged.');
+      return false;
+    }
+    const slug = queueState.slug;
     const t0 = Date.now();
     let lastClick = 0;
-    let idleSince = Date.now();
     const findRemove = function (root) {
       for (const b of root.querySelectorAll('button')) {
         if (!isVisible(b)) continue;
@@ -661,27 +896,28 @@
       }
       return null;
     };
-    while (Date.now() - t0 < 15000) {
+    while (Date.now() - t0 < 30000) {
       if (!onCartPage()) return true;
       if (udemyLimited()) return false;
+      const rows = cartTargetRows(slug);
+      if (!rows.length) return true;
       let btn = null;
       const dialog = document.querySelector('[role="dialog"]');
       if (dialog) btn = findRemove(dialog);
       if (!btn) {
-        for (const wrap of document.querySelectorAll('[class*="shopping-item_"]')) {
-          btn = findRemove(wrap);
+        for (const row of rows) {
+          btn = findRemove(row);
           if (btn) break;
         }
       }
       if (btn) {
         if (Date.now() - lastClick >= 1000) {
           lastClick = Date.now();
-          idleSince = Date.now();
           log('Clicking "Remove" to take the course out of the cart.');
           btn.click();
         }
-      } else if (Date.now() - idleSince >= 3000) {
-        return true;
+      } else if (Date.now() - (lastClick || t0) >= 3000) {
+        return false;
       }
       await sleep(POLL_MS);
     }
@@ -690,7 +926,19 @@
 
   async function removeAndSkip(reason) {
     log('PROBLEM: ' + reason);
-    await removeCartItems();
+    const removed = await removeCartItems();
+    if (!removed) {
+      log('PROBLEM: The paid course may still be in the cart. Check the cart and remove it by hand.');
+      clearAttemptState();
+      clearCouponState();
+      clearSawCart();
+      endRun();
+      if (queueActive()) {
+        await sleep(500);
+        queueReturn('error');
+      }
+      return;
+    }
     clearAttemptState();
     clearCouponState();
     clearSawCart();
@@ -712,6 +960,7 @@
     let couponTries = 0;
     let couponLastAt = 0;
     let couponToggleAt = 0;
+    let couponSubmitSince = 0;
     const tracker = makeSettleTracker();
 
     for (;;) {
@@ -719,16 +968,34 @@
       if (onCheckoutPage()) return checkoutFlow();
       if (!onCartPage()) return finishLeave();
       if (udemyLimited()) { await udemyLimitPause(); return; }
+      if (!holdCartLock()) {
+        noteWait('for the other tab to finish its cart.');
+        await sleep(POLL_MS);
+        continue;
+      }
 
       if (clicked && Date.now() - firstClick >= CHECKOUT_TIMEOUT_MS) {
         fail('The checkout page did not open after clicking "Proceed to Checkout".');
         return;
       }
 
+      const rows = cartRows();
+      const slug = queueState ? queueState.slug : '';
+      const targetRows = slug ? rows.filter(function (r) { return cartRowMatches(r, slug); }) : [];
+      if (rows.length && (targetRows.length !== rows.length || !cartOwned())) {
+        log('PROBLEM: The cart has items that this run did not add. The script leaves the cart unchanged.');
+        clearAttemptState();
+        clearCouponState();
+        clearSawCart();
+        endRun();
+        if (queueActive()) queueReturn('error');
+        return;
+      }
+
       const total = cartTotalText();
       const proceed = findButton('proceed to checkout');
       const free = !!total && isStrictlyFree(total);
-      const state = total ? tracker(total) : 'none';
+      const state = tracker(total);
       if (total && !free) notePaidPrice(total);
 
       if (total && !free) {
@@ -737,18 +1004,22 @@
           if (input) {
             if (couponTries < MAX_COUPON_TRIES) {
               if (!couponLastAt || Date.now() - couponLastAt >= COUPON_RETRY_MS) {
+                if (input.value !== couponCode) setInputValue(input, couponCode);
                 const submit = findCouponSubmit();
                 if (submit) {
                   couponTries++;
                   couponLastAt = Date.now();
+                  couponSubmitSince = 0;
                   log('Entering coupon code ' + couponCode + ' and clicking "Apply" on the cart page' + (MAX_COUPON_TRIES > 1 ? ' (try ' + couponTries + ' of ' + MAX_COUPON_TRIES + ')' : '') + '.');
-                  setInputValue(input, couponCode);
-                  await sleep(150);
-                  const submit2 = findCouponSubmit();
-                  if (submit2) submit2.click();
+                  submit.click();
                   tracker('');
                   await sleep(POLL_MS);
                   continue;
+                }
+                if (!couponSubmitSince) couponSubmitSince = Date.now();
+                if (Date.now() - couponSubmitSince >= CONTROLS_TIMEOUT_MS) {
+                  fail('The coupon "Apply" button did not appear on the cart page.');
+                  return;
                 }
                 noteWait('for the coupon "Apply" button.');
               } else {
@@ -769,6 +1040,7 @@
             } else if (proceed && Date.now() - t0 >= 15000) {
               log('The cart page has no coupon form. Clicking "Proceed to Checkout" to apply the coupon there.');
               startRun();
+              markCartOwned();
               clicked = true;
               firstClick = Date.now();
               lastClick = firstClick;
@@ -824,6 +1096,7 @@
         }
         log('Cart total is ' + readablePrice(total) + ' and stable. Clicking "Proceed to Checkout".');
         startRun();
+        markCartOwned();
         clicked = true;
         firstClick = Date.now();
         lastClick = firstClick;
@@ -840,6 +1113,15 @@
   async function checkoutFlow() {
     log('On the checkout page.');
     markSawCart();
+    if (queueActive() && !cartOwned()) {
+      log('PROBLEM: This checkout was not started by this run. Leaving it alone.');
+      clearAttemptState();
+      clearCouponState();
+      clearSawCart();
+      endRun();
+      queueReturn('error');
+      return;
+    }
     const startPath = location.pathname;
     const t0 = Date.now();
     let notFreeSince = 0;
@@ -848,25 +1130,19 @@
     let couponTries = 0;
     let couponLastAt = 0;
     let couponToggleAt = 0;
+    let couponSubmitSince = 0;
     const tracker = makeSettleTracker();
 
     for (;;) {
       if (udemyLimited()) { await udemyLimitPause(); return; }
+      if (!holdCartLock()) {
+        noteWait('for the other tab to finish its cart.');
+        await sleep(POLL_MS);
+        continue;
+      }
       if (!onCheckoutPage() || location.pathname !== startPath) {
-        if (enrollStart) {
-          if (onSuccessPage()) {
-            finishSuccess();
-          } else {
-            log('Enrollment finished.');
-            clearAttemptState();
-            clearCouponState();
-            if (queueActive()) { queueReturn('done'); return; }
-            clearSawCart();
-            endRun();
-          }
-        } else {
-          finishLeave();
-        }
+        if (enrollStart && enrollmentConfirmed()) finishSuccess();
+        else finishLeave();
         return;
       }
 
@@ -877,12 +1153,12 @@
 
       const total = checkoutTotalText();
       const btn = findButton('enroll now');
+      const state = tracker(total);
       if (total) notePaidPrice(total);
 
       if (!enrollStart) {
         if (total) {
           const free = isStrictlyFree(total);
-          const state = tracker(total);
 
           if (free) {
             notFreeSince = 0;
@@ -897,6 +1173,7 @@
             } else {
               log('Checkout total is ' + readablePrice(total) + ' and stable. Clicking "Enroll now".');
               startRun();
+              markCartOwned();
               enrollStart = Date.now();
               lastRetry = enrollStart;
               btn.click();
@@ -928,18 +1205,22 @@
               }
             } else if (couponTries < MAX_COUPON_TRIES) {
               if (!couponLastAt || Date.now() - couponLastAt >= COUPON_RETRY_MS) {
+                if (input.value !== couponCode) setInputValue(input, couponCode);
                 const submit = findCouponSubmit();
                 if (submit) {
                   couponTries++;
                   couponLastAt = Date.now();
+                  couponSubmitSince = 0;
                   log('Entering coupon code ' + couponCode + ' and clicking "Apply"' + (MAX_COUPON_TRIES > 1 ? ' (try ' + couponTries + ' of ' + MAX_COUPON_TRIES + ')' : '') + '.');
-                  setInputValue(input, couponCode);
-                  await sleep(150);
-                  const submit2 = findCouponSubmit();
-                  if (submit2) submit2.click();
+                  submit.click();
                   tracker('');
                   await sleep(POLL_MS);
                   continue;
+                }
+                if (!couponSubmitSince) couponSubmitSince = Date.now();
+                if (Date.now() - couponSubmitSince >= CONTROLS_TIMEOUT_MS) {
+                  fail('The coupon "Apply" button did not appear on the checkout page.');
+                  return;
                 }
                 noteWait('for the coupon "Apply" button.');
               } else {
@@ -975,6 +1256,21 @@
         continue;
       }
 
+      // Retry only with a current, visible, settled Free total.
+      if (!total || !isStrictlyFree(total)) {
+        if (total && !isStrictlyFree(total)) {
+          fail('Checkout total is not Free anymore. Checkout total: ' + readablePrice(total));
+          return;
+        }
+        noteWait('for the checkout total to appear again.');
+        await sleep(POLL_MS);
+        continue;
+      }
+      if (state !== 'settled') {
+        noteWait('for the checkout total to stop changing.');
+        await sleep(POLL_MS);
+        continue;
+      }
       if (btn && Date.now() - lastRetry >= BUTTON_RETRY_MS) {
         lastRetry = Date.now();
         log('Clicking "Enroll now" again.');
@@ -1019,11 +1315,14 @@
       if (udemyLimited()) { await udemyLimitPause(); return; }
 
       const enrollBox = findEnrollBox();
+      const boxPrice = enrollBox ? enrollBox.price : '';
+      const state = boxTracker(boxPrice);
       if (enrollBox) {
-        const state = enrollBox.price ? boxTracker(enrollBox.price) : 'none';
         if (isStrictlyFree(enrollBox.price)) {
           if (state === 'settled') {
+            await waitCartLock();
             startRun();
+            markCartOwned();
             log('Price is ' + readablePrice(enrollBox.price) + ' and stable. Clicking "Enroll now".');
             enrollBox.btn.click();
             return waitForEnrollFinish(startPath);
@@ -1040,7 +1339,7 @@
       }
 
       if (coupon) {
-        if (findBuyOption()) break;
+        if (findBuyOption() || findAddToCart()) break;
         if (Date.now() - attemptStart >= ATTEMPT_TIMEOUT_MS) {
           await retryOrGiveUp('The "Buy individual course" option did not appear.');
           return;
@@ -1104,6 +1403,7 @@
       const priceEl = buyPriceText(opt, addBtn);
       const price = priceEl ? label(priceEl) : '';
       if (!price) {
+        priceTracker('');
         if (Date.now() - optionStart >= ATTEMPT_TIMEOUT_MS) {
           await retryOrGiveUp('The course price did not appear.');
           return;
@@ -1119,8 +1419,10 @@
         if (state === 'settled') {
           if (coupon) {
             if (addBtn) {
+              await waitCartLock();
               log('Price is not Free (' + readablePrice(price) + '). Clicking "Add to cart" to apply the coupon code on the cart page.');
               startRun();
+              markCartOwned();
               addBtn.click();
               break;
             }
@@ -1154,8 +1456,10 @@
         continue;
       }
 
+      await waitCartLock();
       log('Verified a stable Free price (' + readablePrice(price) + '). Clicking "add to cart".');
       startRun();
+      markCartOwned();
       addBtn.click();
       break;
     }
@@ -1167,12 +1471,7 @@
       if (onSuccessPage()) { finishSuccess(); return; }
       if (onCartPage() || onCheckoutPage()) return route();
       if (leftCourse() || isLearnPage()) {
-        log('Enrollment finished.');
-        clearAttemptState();
-        clearCouponState();
-        clearSawCart();
-        if (queueActive()) { queueReturn('done'); return; }
-        endRun();
+        finishLeave();
         return;
       }
       if (findAlreadyEnrolled()) { await finishAlreadyEnrolled(); return; }
@@ -1220,17 +1519,10 @@
     }
 
     if (!onCoursePage() || isLearnPage()) {
-      if (queueActive()) {
-        renderBox();
-        log('Enrollment finished.');
-        clearAttemptState();
-        clearCouponState();
-        queueReturn('done');
+      renderBox();
+      if (queueActive() || runActive()) {
+        finishLeave();
         return;
-      }
-      if (runActive() && (sawCart() || isLearnPage())) {
-        renderBox();
-        log('Enrollment finished.');
       }
       clearAttemptState();
       clearCouponState();
@@ -1250,9 +1542,9 @@
   function sbLimitText(html, status) {
     if (status === 429 || status === 503) return true;
     if (!html) return false;
-    const m = html.slice(0, 4000).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const t = m ? m[1] : '';
-    return /too many requests|just a moment|attention required|rate limit|access denied/i.test(t);
+    // Only Cloudflare challenge markers count as a limit, not normal course titles.
+    const head = html.slice(0, 6000).toLowerCase();
+    return /cf-browser-verification|challenge-platform|just a moment|attention required|captcha|verify you are human|checking your browser/.test(head);
   }
 
   async function sbFetch(url) {
@@ -1282,7 +1574,7 @@
     try {
       if (st) localStorage.setItem(SB_SCAN_KEY, JSON.stringify(st));
       else localStorage.removeItem(SB_SCAN_KEY);
-    } catch (e) {}
+    } catch (e) { noteSaveProblem('the scan progress', e); }
   }
 
   // ---------- Tabs that work on the queue together ----------
@@ -1300,6 +1592,35 @@
     try { return sessionStorage.getItem(SB_WORKER_KEY) === '1'; } catch (e) { return false; }
   }
 
+  // Cross-tab lock for StudyBullet storage changes (queue, claims).
+  function sbLoadLock() {
+    try {
+      const c = JSON.parse(localStorage.getItem(SB_LOCK_KEY) || 'null');
+      if (c && c.id) return c;
+    } catch (e) {}
+    return null;
+  }
+
+  const SB_BUSY = {};
+
+  function sbWithLock(fn) {
+    const me = sbTabId();
+    for (let i = 0; i < 3; i++) {
+      const cur = sbLoadLock();
+      if (!cur || cur.id === me || Date.now() - (cur.at || 0) > 3000) {
+        try { localStorage.setItem(SB_LOCK_KEY, JSON.stringify({ id: me, at: Date.now() })); } catch (e) { return null; }
+        const chk = sbLoadLock();
+        if (chk && chk.id === me) {
+          try { return fn(); } finally {
+            const c2 = sbLoadLock();
+            if (c2 && c2.id === me) { try { localStorage.removeItem(SB_LOCK_KEY); } catch (e) {} }
+          }
+        }
+      }
+    }
+    return SB_BUSY;
+  }
+
   function sbLoadClaims() {
     try {
       const c = JSON.parse(localStorage.getItem(SB_CLAIMS_KEY) || '{}');
@@ -1309,22 +1630,47 @@
   }
 
   function sbSaveClaims(c) {
-    try { localStorage.setItem(SB_CLAIMS_KEY, JSON.stringify(c)); } catch (e) {}
+    try { localStorage.setItem(SB_CLAIMS_KEY, JSON.stringify(c)); } catch (e) { noteSaveProblem('the tab claims', e); }
   }
 
-  function sbClaim(idx) {
-    const id = sbTabId();
+  function sbClaimFree(id) {
     const c = sbLoadClaims();
-    c[String(idx)] = { id: id, at: Date.now() };
-    sbSaveClaims(c);
+    const cl = c[id];
+    if (!cl || !cl.id) return true;
+    if (cl.id === sbTabId()) return true;
+    return Date.now() - (cl.at || 0) >= CLAIM_TTL_MS;
   }
 
-  function sbReleaseClaim(idx) {
-    const c = sbLoadClaims();
-    if (c[String(idx)]) {
-      delete c[String(idx)];
+  // Read the latest queue, check that the item is still pending and free, then claim it.
+  function sbClaim(id, token) {
+    const me = sbTabId();
+    const res = sbWithLock(function () {
+      const q = sbLoadQueue();
+      const item = (q.links || []).find(function (l) { return l && l.id === id; });
+      if (!item || item.status !== 'pending') return false;
+      const c = sbLoadClaims();
+      const cl = c[id];
+      if (cl && cl.id && cl.id !== me && Date.now() - (cl.at || 0) < CLAIM_TTL_MS) return false;
+      c[id] = { id: me, token: token, at: Date.now() };
       sbSaveClaims(c);
-    }
+      return true;
+    });
+    return res === true;
+  }
+
+  function sbReleaseClaim(id, token) {
+    const me = sbTabId();
+    const res = sbWithLock(function () {
+      const c = sbLoadClaims();
+      const cl = c[id];
+      if (cl && cl.id === me && (!token || cl.token === token)) {
+        delete c[id];
+        sbSaveClaims(c);
+        return true;
+      }
+      return false;
+    });
+    return res === true;
   }
 
   function sbOthersActive(exceptId) {
@@ -1341,13 +1687,10 @@
 
   function sbClaimableIndex() {
     if (!queueData || !Array.isArray(queueData.links)) return -1;
-    const id = sbTabId();
-    const c = sbLoadClaims();
-    const now = Date.now();
     for (let i = 0; i < queueData.links.length; i++) {
-      if (queueData.links[i].status !== 'pending') continue;
-      const cl = c[String(i)];
-      if (!cl || cl.id === id || now - cl.at >= CLAIM_TTL_MS) return i;
+      const l = queueData.links[i];
+      if (!l || l.status !== 'pending' || !l.id) continue;
+      if (sbClaimFree(l.id)) return i;
     }
     return -1;
   }
@@ -1361,17 +1704,10 @@
   }
 
   // ---------- Audit ----------
-  function sbPriceText(num) {
-    const links = queueData && Array.isArray(queueData.links) ? queueData.links : [];
-    let sym = '';
-    for (const l of links) {
-      if (!l.paidPrice) continue;
-      const m = String(l.paidPrice).match(/^[^\d\s]*/);
-      if (m && m[0]) { sym = m[0]; break; }
-    }
+  function sbPriceText(num, cur) {
     const n = isFinite(num) ? num : 0;
     const s = n.toFixed(2).replace(/\.00$/, '').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-    return (sym || '') + s;
+    return ((cur || '') ? (cur + ' ') : '') + s;
   }
 
   function sbAuditLines() {
@@ -1380,17 +1716,22 @@
     const fresh = done.filter(function (l) { return l.note !== 'already enrolled'; });
     const skipped = links.filter(function (l) { return l.status === 'skipped'; });
     const errors = links.filter(function (l) { return l.status === 'error'; });
-    let paid = 0;
+    const byCur = new Map();
     let priced = 0;
     for (const l of fresh) {
       if (!l.paidPrice) continue;
       const p = parsePriceNumber(l.paidPrice);
-      if (p > 0) { paid += p; priced++; }
+      if (!(p > 0)) continue;
+      const cur = priceCurrency(l.paidPrice);
+      byCur.set(cur, (byCur.get(cur) || 0) + p);
+      priced++;
     }
+    const groups = Array.from(byCur.entries());
     const out = [];
     out.push('AUDIT: ' + done.length + ' course' + (done.length === 1 ? '' : 's') + ' enrolled for free through the script (' + fresh.length + ' new, ' + (done.length - fresh.length) + ' already enrolled before).');
     if (priced) {
-      out.push('Original price of the ' + priced + ' newly enrolled course' + (priced === 1 ? '' : 's') + ': ' + sbPriceText(paid) + '. You saved ' + sbPriceText(paid) + ' with the script.');
+      const parts = groups.map(function (g) { return sbPriceText(g[1], g[0]); });
+      out.push('Original price of the ' + priced + ' newly enrolled course' + (priced === 1 ? '' : 's') + ': ' + parts.join(', ') + '. You saved ' + parts.join(', ') + ' with the script.');
     } else if (fresh.length) {
       out.push('The original paid price was not shown for these free courses, so the saved amount is not counted.');
     }
@@ -1446,28 +1787,42 @@
       if (!/^https?:$/.test(u.protocol)) continue;
       if (!/(^|\.)udemy\.com$/i.test(u.hostname)) continue;
       if (!/^\/course\/[^/]+/.test(u.pathname)) continue;
-      const coupon = !!(u.searchParams.get('couponCode') || '').trim();
+      const coupon = (u.searchParams.get('couponCode') || '').trim();
       const enroll = a.classList.contains('enroll_btn') || /enroll/i.test(label(a));
       const prio = (coupon ? 0 : 2) + (enroll ? 0 : 1);
       const slug = u.pathname.replace(/\/+$/, '').toLowerCase();
+      // Keep the coupon in the identity so alternate coupons are not dropped.
+      const key = slug + (coupon ? '?c=' + coupon.toLowerCase() : '');
       u.hash = '';
-      const prev = best.get(slug);
+      const prev = best.get(key);
       if (prev && prev.prio <= prio) continue;
-      best.set(slug, { slug: slug, url: u.href, coupon: coupon, prio: prio });
+      best.set(key, { slug: key, url: u.href, coupon: !!coupon, prio: prio });
     }
     return Array.from(best.values());
   }
 
   function sbLoadQueue() {
     try {
-      const q = JSON.parse(localStorage.getItem(SB_QUEUE_KEY) || 'null');
-      if (q && Array.isArray(q.links)) return q;
-    } catch (e) {}
-    return { links: [] };
+      const raw = localStorage.getItem(SB_QUEUE_KEY);
+      if (!raw) return { links: [], gen: 0 };
+      const q = JSON.parse(raw);
+      if (q && Array.isArray(q.links)) {
+        if (!Number.isInteger(q.gen)) q.gen = 0;
+        for (const l of q.links) {
+          if (l && l.url && !l.id) l.id = sbKeyHash(sbItemKey(l));
+        }
+        return q;
+      }
+      log('PROBLEM: Saved queue ' + SB_QUEUE_KEY + ' has a bad shape. Starting with an empty queue.');
+    } catch (e) {
+      try { localStorage.setItem(SB_QUEUE_CORRUPT_KEY, localStorage.getItem(SB_QUEUE_KEY) || ''); } catch (e2) {}
+      log('PROBLEM: Could not read the saved queue ' + SB_QUEUE_KEY + ': ' + (e && e.message ? e.message : String(e)) + '. Starting with an empty queue. The old value is kept in ' + SB_QUEUE_CORRUPT_KEY + '.');
+    }
+    return { links: [], gen: 0 };
   }
 
   function sbSaveQueue() {
-    try { localStorage.setItem(SB_QUEUE_KEY, JSON.stringify(queueData)); } catch (e) {}
+    try { localStorage.setItem(SB_QUEUE_KEY, JSON.stringify(queueData)); } catch (e) { noteSaveProblem('the queue', e); }
   }
 
   function sbRunning() {
@@ -1532,7 +1887,7 @@
   }
 
   function sbGo(idx) {
-    const links = queueData.links;
+    const links = queueData && queueData.links ? queueData.links : [];
     if (idx < 0 || idx >= links.length) return;
     const item = links[idx];
     let u;
@@ -1543,26 +1898,69 @@
       sbRender();
       return;
     }
+    const itemId = item.id || sbKeyHash(sbItemKey(item));
+    item.id = itemId;
+    if (!HAS_GM) {
+      log('PROBLEM: Tampermonkey storage is not available. Queue links cannot start safely.');
+      sbSetStatus('Tampermonkey storage is not available.');
+      sbRender();
+      return;
+    }
+    const token = makeToken();
+    if (!sbClaim(itemId, token)) {
+      log('Another tab is handling this link now. Waiting.');
+      setTimeout(function () { sbContinue(); }, 700);
+      return;
+    }
+    queueData = sbLoadQueue();
+    const freshItem = (queueData.links || []).find(function (l) { return l && l.id === itemId; }) || item;
+    const returnUrl = location.origin + location.pathname + location.search;
+    const courseUrl = u.origin + u.pathname + u.search;
+    const gen = queueData.gen || 0;
+    const slugM = u.pathname.match(/^\/course\/([^/]+)/i);
+    const slug = slugM ? slugM[1].toLowerCase() : '';
+    gmSet(SB_DISPATCH_GM_KEY, JSON.stringify({
+      token: token, at: Date.now(), idx: idx, id: itemId,
+      title: freshItem.title || '', gen: gen, returnUrl: returnUrl,
+      courseUrl: courseUrl, slug: slug
+    }));
     const params = new URLSearchParams();
     params.set('aeq', '1');
     params.set('i', String(idx));
-    params.set('r', location.origin + location.pathname + location.search);
+    params.set('id', itemId);
+    params.set('k', token);
+    params.set('g', String(gen));
+    params.set('r', returnUrl);
     u.hash = params.toString();
-    sbClaim(idx);
     sbSetStatus('Opening Udemy course ' + (idx + 1) + ' of ' + links.length + ': ' + item.title);
     log('Opening Udemy course ' + (idx + 1) + ' of ' + links.length + ': ' + item.url);
     location.href = u.href;
   }
 
   function sbContinue() {
-    if (scanning || !sbRunning()) return;
+    if (scanning) return;
     queueData = sbLoadQueue();
+    if (!sbRunning()) {
+      queueData = sbLoadQueue();
+      if (sbIsWorker() && sbPendingIndex() === -1) {
+        log('This worker tab is no longer needed. Closing it.');
+        try { window.close(); } catch (e) {}
+      }
+      return;
+    }
+    const cool = udCooldownLeft();
+    if (cool > 0) {
+      const waitS = Math.ceil(cool / 1000);
+      sbSetStatus('Udemy limit pause. Resuming the queue in ' + waitS + 's...');
+      setTimeout(function () { sbContinue(); }, Math.min(cool + 200, 5000));
+      return;
+    }
     const me = sbTabId();
     const idx = sbClaimableIndex();
     if (idx === -1) {
       if (sbPendingIndex() !== -1) {
         sbSetStatus('Waiting for the other tab(s) to finish their links...');
-        setTimeout(function () { if (sbRunning()) sbContinue(); }, 1500);
+        setTimeout(function () { sbContinue(); }, 1500);
         return;
       }
       const failed = sbFailedCount();
@@ -1596,81 +1994,156 @@
     sbGo(idx);
   }
 
+  function sbParseReturnHash() {
+    const raw = (location.hash || '').replace(/^#/, '');
+    if (!raw) return null;
+    const m = raw.match(/^aer=([^&:]+):(done|enrolled|notfree|error)(?:&(.*))?$/);
+    if (!m) return null;
+    const p = new URLSearchParams(m[3] || '');
+    return { id: decodeURIComponent(m[1]), res: m[2], token: p.get('k') || '', gen: Number(p.get('g') || 0), price: p.get('p') || '' };
+  }
+
   function sbHandleHash() {
-    const m = (location.hash || '').match(/^#aer=(\d+):(done|enrolled|notfree|error)(?:&p=([^&]*))?$/);
-    if (!m) return false;
-    const idx = parseInt(m[1], 10);
-    const res = m[2];
-    let price = '';
-    try { price = m[3] ? decodeURIComponent(m[3]) : ''; } catch (e) { price = ''; }
-    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
-    queueData = sbLoadQueue();
-    sbReleaseClaim(idx);
-    const item = queueData && queueData.links ? queueData.links[idx] : null;
-    if (item) {
-      if (res === 'done') {
-        item.status = 'done';
-        item.note = 'enrolled';
-        if (price) item.paidPrice = price;
-        sbMarkDone(sbItemKey(item), 'e');
-        log('Enrolled: ' + item.title + (price ? ' (was ' + price + ')' : ''));
-      } else if (res === 'enrolled') {
-        item.status = 'done';
-        item.note = 'already enrolled';
-        sbMarkDone(sbItemKey(item), 'a');
-        log('Already enrolled: ' + item.title);
-      } else if (res === 'notfree') {
-        item.status = 'skipped';
-        item.note = 'not free';
-        if (price) item.paidPrice = price;
-        log('Skipped (not free): ' + item.title);
+    const h = sbParseReturnHash();
+    if (!h) return false;
+    const me = sbTabId();
+    let item = null;
+    const ok = sbWithLock(function () {
+      const q = sbLoadQueue();
+      if ((q.gen || 0) !== h.gen) return false;
+      const claimsNow = sbLoadClaims();
+      const cl = claimsNow[h.id];
+      if (!h.token || !cl || cl.id !== me || cl.token !== h.token) return false;
+      const it = (q.links || []).find(function (l) { return l && l.id === h.id; });
+      if (!it) return false;
+      if (h.res === 'done') {
+        it.status = 'done';
+        it.note = 'enrolled';
+        if (h.price) it.paidPrice = h.price;
+      } else if (h.res === 'enrolled') {
+        it.status = 'done';
+        it.note = 'already enrolled';
+      } else if (h.res === 'notfree') {
+        it.status = 'skipped';
+        it.note = 'not free';
+        if (h.price) it.paidPrice = h.price;
       } else {
-        item.status = 'error';
-        item.note = 'error';
-        if (price) item.paidPrice = price;
-        log('Error: ' + item.title);
+        it.status = 'error';
+        it.note = 'error';
+        if (h.price) it.paidPrice = h.price;
       }
+      delete claimsNow[h.id];
+      queueData = q;
       sbSaveQueue();
+      sbSaveClaims(claimsNow);
+      item = it;
+      return true;
+    });
+    if (ok === SB_BUSY) {
+      // Another tab holds the short lock. Reload with the hash intact to try again.
+      sbHashBusy = true;
+      setTimeout(function () { try { location.reload(); } catch (e) {} }, 400);
+      return true;
+    }
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (ok !== true) {
+      queueData = sbLoadQueue();
+      log('PROBLEM: Ignored a queue result that did not match this tab and the active run.');
+      return true;
+    }
+    if (h.res === 'done') {
+      sbMarkDone(sbItemKey(item), 'e');
+      log('Enrolled: ' + item.title + (h.price ? ' (was ' + h.price + ')' : ''));
+    } else if (h.res === 'enrolled') {
+      sbMarkDone(sbItemKey(item), 'a');
+      log('Already enrolled: ' + item.title);
+    } else if (h.res === 'notfree') {
+      log('Skipped (not free): ' + item.title);
+    } else {
+      log('Error: ' + item.title);
     }
     return true;
   }
 
   function sbHandleLimitHash() {
-    const m = (location.hash || '').match(/^#aeb=(\d+)$/);
-    if (!m) return false;
-    const idx = parseInt(m[1], 10);
-    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
-    queueData = sbLoadQueue();
-    sbReleaseClaim(idx);
-    const item = queueData && queueData.links ? queueData.links[idx] : null;
-    if (item) {
-      item.status = 'pending';
-      item.note = 'paused (Udemy limit)';
+    const raw = (location.hash || '').replace(/^#/, '');
+    if (!/^aeb=/.test(raw)) return false;
+    const p = new URLSearchParams(raw);
+    const id = p.get('aeb') || '';
+    const token = p.get('k') || '';
+    const gen = Number(p.get('g') || 0);
+    const me = sbTabId();
+    let item = null;
+    const ok = sbWithLock(function () {
+      const q = sbLoadQueue();
+      if ((q.gen || 0) !== gen) return false;
+      const claimsNow = sbLoadClaims();
+      const cl = claimsNow[id];
+      if (!id || !token || !cl || cl.id !== me || cl.token !== token) return false;
+      const it = (q.links || []).find(function (l) { return l && l.id === id; });
+      if (!it) return false;
+      it.status = 'pending';
+      it.note = 'paused (Udemy limit)';
+      delete claimsNow[id];
+      queueData = q;
       sbSaveQueue();
-      log('Udemy limited requests on link ' + (idx + 1) + '. It stays pending and will run again.');
+      sbSaveClaims(claimsNow);
+      item = it;
+      return true;
+    });
+    if (ok === SB_BUSY) {
+      sbHashBusy = true;
+      setTimeout(function () { try { location.reload(); } catch (e) {} }, 400);
+      return true;
     }
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (ok !== true) {
+      queueData = sbLoadQueue();
+      log('PROBLEM: Ignored an Udemy limit return that did not match this tab and the active run.');
+      return true;
+    }
+    log('Udemy limited requests on link "' + (item.title || item.url) + '". It stays pending and will run again.');
     return true;
   }
 
   async function sbAfterLimitReturn() {
-    sbSetRunning(true);
+    if (!sbRunning()) {
+      log('Queue is paused. The limited link stays pending.');
+      sbSetStatus('Paused. Press Start to continue.');
+      sbRender();
+      return;
+    }
     const st = sbLoadScan();
     if (st) {
-      const waitS = Math.round(SB_LIMIT_BACKOFF_MS / 1000);
+      const waitS = Math.round(UD_LIMIT_BACKOFF_MS / 1000);
       scanning = true;
       log('Waiting ' + waitS + ' seconds, then continuing the StudyBullet scan (Udemy was limiting requests).');
       sbSetStatus('Udemy limit pause. Continuing the StudyBullet scan in ' + waitS + 's...');
       sbRender();
-      await sleep(SB_LIMIT_BACKOFF_MS);
+      await sleep(UD_LIMIT_BACKOFF_MS);
       scanning = false;
+      if (!sbRunning()) {
+        sbSetStatus('Paused. Press Start to continue.');
+        sbRender();
+        return;
+      }
       await sbScan(true);
       return;
     }
-    const waitU = Math.round(UD_LIMIT_BACKOFF_MS / 1000);
+    const left = udCooldownLeft();
+    const waitMs = Math.max(left, 1000);
+    const waitU = Math.round(waitMs / 1000);
     log('Waiting ' + waitU + ' seconds, then resuming the queue (Udemy was limiting requests).');
     sbSetStatus('Udemy limit pause. Resuming the queue in ' + waitU + 's...');
     sbRender();
-    await sleep(UD_LIMIT_BACKOFF_MS);
+    await sleep(waitMs);
+    clearUdCooldown();
+    if (!sbRunning()) {
+      sbSetStatus('Paused. Press Start to continue.');
+      sbRender();
+      return;
+    }
+    queueData = sbLoadQueue();
     if (sbPendingIndex() !== -1) sbContinue();
   }
 
@@ -1820,11 +2293,14 @@
     });
     clearBtn.addEventListener('click', function () {
       sbSetRunning(false);
-      queueData = { links: [] };
+      const oldGen = (queueData && queueData.gen) || 0;
+      queueData = { links: [], gen: oldGen + 1 };
       sbSaveQueue();
       sbSaveScan(null);
       sbSaveClaims({});
-      log('Queue cleared.');
+      clearUdCooldown();
+      try { localStorage.setItem(SB_ABORT_KEY, String(Date.now())); } catch (e) {}
+      log('Queue cleared. Pending links and scan progress are gone. The enrolled history and the last audit are kept.');
       sbSetStatus('Queue cleared.');
       sbRender();
     });
@@ -1884,7 +2360,7 @@
   }
 
   function sbSaveDone(d) {
-    try { localStorage.setItem(SB_DONE_KEY, JSON.stringify(d)); } catch (e) {}
+    try { localStorage.setItem(SB_DONE_KEY, JSON.stringify(d)); } catch (e) { noteSaveProblem('the already enrolled memory', e); }
   }
 
   // Small memory of finished links: hash of the link -> code (e = enrolled, a = already enrolled).
@@ -1896,14 +2372,43 @@
 
   function sbLoadRecent() {
     try {
-      const a = JSON.parse(localStorage.getItem(SB_RECENT_KEY) || '[]');
-      if (Array.isArray(a)) return a.filter(function (x) { return typeof x === 'string'; });
+      const v = JSON.parse(localStorage.getItem(SB_RECENT_KEY) || '[]');
+      if (Array.isArray(v)) return { from: 0, to: 0, hashes: v.filter(function (x) { return typeof x === 'string'; }) };
+      if (v && Array.isArray(v.hashes)) {
+        return {
+          from: Number(v.from) || 0,
+          to: Number(v.to) || 0,
+          hashes: v.hashes.filter(function (x) { return typeof x === 'string'; })
+        };
+      }
     } catch (e) {}
-    return [];
+    return { from: 0, to: 0, hashes: [] };
+  }
+
+  function sbAbortMark() {
+    try { return localStorage.getItem(SB_ABORT_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function sbHoldScanLock() {
+    const me = sbTabId();
+    try {
+      const cur = JSON.parse(localStorage.getItem(SB_SCAN_LOCK_KEY) || 'null');
+      if (cur && cur.id && cur.id !== me && Date.now() - (cur.at || 0) < SCAN_LOCK_TTL_MS) return false;
+      localStorage.setItem(SB_SCAN_LOCK_KEY, JSON.stringify({ id: me, at: Date.now() }));
+      const chk = JSON.parse(localStorage.getItem(SB_SCAN_LOCK_KEY) || 'null');
+      return !!chk && chk.id === me;
+    } catch (e) { return false; }
+  }
+
+  function sbReleaseScanLock() {
+    try {
+      const cur = JSON.parse(localStorage.getItem(SB_SCAN_LOCK_KEY) || 'null');
+      if (cur && cur.id === sbTabId()) localStorage.removeItem(SB_SCAN_LOCK_KEY);
+    } catch (e) {}
   }
 
   function sbSaveRecent(list) {
-    try { localStorage.setItem(SB_RECENT_KEY, JSON.stringify(list.slice(0, SB_RECENT_N))); } catch (e) {}
+    try { localStorage.setItem(SB_RECENT_KEY, JSON.stringify(list)); } catch (e) { noteSaveProblem('the stop marker', e); }
   }
 
   function sbPruneDoneQueue() {
@@ -1932,28 +2437,41 @@
     const sorted = found.slice().sort(function (a, b) {
       return (a.order === undefined ? 1e9 : a.order) - (b.order === undefined ? 1e9 : b.order);
     });
+    const prev = queueData && Array.isArray(queueData.links) ? queueData.links : [];
+    const oldGen = (queueData && queueData.gen) || 0;
     if (!partial) {
-      // Fresh queue: only the links found by this scan. Old failed links are dropped so storage stays small.
-      queueData = {
-        createdAt: Date.now(),
-        autoRetried: false,
-        links: sorted.map(function (f) {
-          return { url: f.url, title: f.title, source: f.source, coupon: !!f.coupon, status: 'pending', note: '', order: f.order || 0 };
-        })
-      };
+      // Fresh queue: links found by this scan, plus saved pending links that were not found again.
+      const foundKeys = new Set(sorted.map(function (f) { return sbItemKey(f); }));
+      const pendingKept = prev.filter(function (l) {
+        return l && l.url && l.status === 'pending' && !foundKeys.has(sbItemKey(l));
+      });
+      for (const it of prev) {
+        if (it && it.url && it.status === 'done') sbMarkDone(sbItemKey(it), it.note === 'already enrolled' ? 'a' : 'e');
+      }
+      const links = sorted.map(function (f) {
+        const k = sbItemKey(f);
+        return { id: sbKeyHash(k), url: f.url, title: f.title, source: f.source, coupon: !!f.coupon, status: 'pending', note: '', order: f.order || 0 };
+      });
+      for (const p of pendingKept) {
+        if (!p.id) p.id = sbKeyHash(sbItemKey(p));
+        if (links.some(function (l) { return l.id === p.id; })) continue;
+        links.push(p);
+        kept++;
+      }
+      queueData = { createdAt: Date.now(), gen: oldGen + 1, autoRetried: false, links: links };
       sbSaveClaims({});
     } else {
-      const existing = queueData && Array.isArray(queueData.links) ? queueData.links : [];
+      const existing = prev;
       const have = new Set(existing.map(sbItemKey));
       const links = existing.slice();
       for (const f of sorted) {
-        const item = { url: f.url, title: f.title, source: f.source, coupon: !!f.coupon, status: 'pending', note: '', order: f.order || 0 };
-        const k = sbItemKey(item);
+        const k = sbItemKey(f);
         if (have.has(k)) continue;
         have.add(k);
-        links.push(item);
+        links.push({ id: sbKeyHash(k), url: f.url, title: f.title, source: f.source, coupon: !!f.coupon, status: 'pending', note: '', order: f.order || 0 });
       }
-      queueData = { createdAt: (queueData && queueData.createdAt) || Date.now(), autoRetried: false, links: links };
+      for (const l of links) { if (l && l.url && !l.id) l.id = sbKeyHash(sbItemKey(l)); }
+      queueData = { createdAt: (queueData && queueData.createdAt) || Date.now(), gen: oldGen, autoRetried: false, links: links };
     }
     sbSaveQueue();
     return { kept: kept, skippedDone: skippedDone };
@@ -1967,6 +2485,9 @@
     let recentFound = [];
     let recentMatch = 0;
     let reachedKnown = false;
+    let useMarker = false;
+    let limitKey = '';
+    let limitCount = 0;
     if (resume) {
       const st = sbLoadScan();
       if (!st) {
@@ -1980,6 +2501,8 @@
         courseIdx = st.courseIdx || 0;
         for (const e of (st.udemy || [])) udemy.set(e[0], e[1]);
         if (Array.isArray(st.recentFound)) recentFound = st.recentFound;
+        limitKey = st.limitKey || '';
+        limitCount = st.limitCount || 0;
       }
     }
     if (!resume) {
@@ -1995,14 +2518,25 @@
       courseIdx = 0;
       sbSetRunning(false);
     }
-    if (resume && recentStored.length && recentFound.length) {
+    // The stop marker only applies when this scan covers pages inside the saved range
+    // and the marker holds the documented number of newest links.
+    if (recentStored.hashes.length === SB_RECENT_N && recentStored.from >= 1 && recentStored.to >= to && from >= recentStored.from) {
+      useMarker = true;
+    }
+    if (resume && useMarker && recentFound.length) {
       for (const h of recentFound) {
-        if (h === recentStored[recentMatch]) recentMatch++;
-        else if (h === recentStored[0]) recentMatch = 1;
+        if (h === recentStored.hashes[recentMatch]) recentMatch++;
+        else if (h === recentStored.hashes[0]) recentMatch = 1;
         else recentMatch = 0;
-        if (recentMatch >= recentStored.length) { reachedKnown = true; break; }
+        if (recentMatch >= SB_RECENT_N) { reachedKnown = true; break; }
       }
     }
+    if (!sbHoldScanLock()) {
+      log('Another tab is already scanning StudyBullet. This tab waits.');
+      return;
+    }
+    const scanAbort = sbAbortMark();
+    const aborted = function () { return sbAbortMark() !== scanAbort; };
     scanning = true;
     if (!resume) resetLog();
     log('Script started.');
@@ -2010,71 +2544,116 @@
     else log('Reading studybullet pages ' + from + ' to ' + to + '.');
     sbRender();
     let limited = false;
+    let failedRead = false;
     try {
       if (phase === 'listing') {
         const have = new Set(courseList.map(function (e) { return e[0]; }));
         for (let p = nextPage; p <= to; p++) {
+          if (aborted()) break;
+          if (!sbHoldScanLock()) break;
           sbSetStatus('Reading listing page ' + p + ' of ' + to + '...');
           const url = p === 1 ? 'https://studybullet.com/' : 'https://studybullet.com/page/' + p + '/';
           let r = await sbFetch(url);
-          if (!r.limited && !r.text && p === 1) r = await sbFetch('https://studybullet.com/page/1/');
-          if (r.limited) { limited = true; nextPage = p; break; }
+          if (!r.limited && !r.text && r.status !== 404 && p === 1) r = await sbFetch('https://studybullet.com/page/1/');
+          if (r.limited) {
+            const k = 'L' + p;
+            limitCount = (limitKey === k ? limitCount : 0) + 1;
+            limitKey = k;
+            if (limitCount >= SB_MAX_LIMIT_TRIES) {
+              log('PROBLEM: StudyBullet kept limiting listing page ' + p + '. Skipping it.');
+              limitKey = '';
+              limitCount = 0;
+              nextPage = p + 1;
+              continue;
+            }
+            limited = true;
+            nextPage = p;
+            break;
+          }
           if (!r.text) {
-            log('PROBLEM: Could not read listing page ' + p + '.');
+            if (r.status === 404) {
+              nextPage = p + 1; // the page does not exist
+            } else {
+              log('PROBLEM: Could not read listing page ' + p + '. It stays for the next try.');
+              failedRead = true;
+              nextPage = p;
+              break;
+            }
           } else {
             for (const f of sbParseListing(r.text)) {
               if (have.has(f.url)) continue;
               have.add(f.url);
               courseList.push([f.url, f.title]);
             }
+            limitKey = '';
+            limitCount = 0;
+            nextPage = p + 1;
           }
           await sleep(SB_FETCH_GAP_MS);
         }
-        if (!limited) {
+        if (!limited && !failedRead && !aborted()) {
           phase = 'courses';
           courseIdx = 0;
           nextPage = 1;
           log('Found ' + courseList.length + ' course pages.');
         }
       }
-      if (!limited && phase === 'courses') {
+      if (!limited && !failedRead && !aborted() && phase === 'courses') {
         for (; courseIdx < courseList.length; courseIdx++) {
+          if (aborted()) break;
+          if (!sbHoldScanLock()) break;
           const courseUrl = courseList[courseIdx][0];
           const title = courseList[courseIdx][1];
           sbSetStatus('Checking course page ' + (courseIdx + 1) + ' of ' + courseList.length + '...');
           const r = await sbFetch(courseUrl);
-          if (r.limited) { limited = true; break; }
+          if (r.limited) {
+            const k = 'C' + courseIdx;
+            limitCount = (limitKey === k ? limitCount : 0) + 1;
+            limitKey = k;
+            if (limitCount >= SB_MAX_LIMIT_TRIES) {
+              log('PROBLEM: StudyBullet kept limiting ' + courseUrl + '. Skipping it.');
+              limitKey = '';
+              limitCount = 0;
+              continue;
+            }
+            limited = true;
+            break;
+          }
           if (!r.text) {
-            log('PROBLEM: Could not read ' + courseUrl);
-          } else {
-            for (const f of sbParseUdemy(r.text, courseUrl)) {
-              const prev = udemy.get(f.slug);
-              if (!prev || f.prio < prev.prio) {
-                udemy.set(f.slug, {
-                  url: f.url, coupon: f.coupon, prio: f.prio, title: title || f.slug, source: courseUrl,
-                  order: prev && prev.order !== undefined ? prev.order : courseIdx
-                });
-              }
-              if (!prev) {
-                const h = sbKeyHash('u:' + f.slug);
-                recentFound.push(h);
-                if (recentStored.length && !reachedKnown) {
-                  if (h === recentStored[recentMatch]) recentMatch++;
-                  else if (h === recentStored[0]) recentMatch = 1;
-                  else recentMatch = 0;
-                  if (recentMatch >= recentStored.length) reachedKnown = true;
-                }
+            if (r.status === 404) { await sleep(SB_FETCH_GAP_MS); continue; }
+            log('PROBLEM: Could not read ' + courseUrl + '. It stays for the next try.');
+            failedRead = true;
+            break;
+          }
+          limitKey = '';
+          limitCount = 0;
+          for (const f of sbParseUdemy(r.text, courseUrl)) {
+            const prev = udemy.get(f.slug);
+            if (!prev || f.prio < prev.prio) {
+              udemy.set(f.slug, {
+                url: f.url, coupon: f.coupon, prio: f.prio, title: title || f.slug, source: courseUrl,
+                order: prev && prev.order !== undefined ? prev.order : courseIdx
+              });
+            }
+            if (!prev) {
+              const h = sbKeyHash('u:' + f.slug);
+              recentFound.push(h);
+              if (useMarker && !reachedKnown) {
+                if (h === recentStored.hashes[recentMatch]) recentMatch++;
+                else if (h === recentStored.hashes[0]) recentMatch = 1;
+                else recentMatch = 0;
+                if (recentMatch >= SB_RECENT_N) reachedKnown = true;
               }
             }
           }
           await sleep(SB_FETCH_GAP_MS);
           if (reachedKnown) {
             courseIdx++;
-            log('Reached the ' + recentStored.length + ' links saved from the last scan. Stopped the scan here.');
+            log('Reached the ' + SB_RECENT_N + ' newest links saved from the last scan. Stopped the scan here.');
             break;
           }
         }
-        if (!limited) phase = 'done';
+        if (!limited && !failedRead && !aborted()) phase = 'done';
       }
     } catch (e) {
       log('PROBLEM: ' + (e && e.message ? e.message : String(e)));
@@ -2082,20 +2661,31 @@
       scanning = false;
     }
 
-    const stoppedEarly = limited || phase !== 'done';
+    if (aborted()) {
+      sbReleaseScanLock();
+      log('PROBLEM: Scan cancelled by Clear.');
+      queueData = sbLoadQueue();
+      sbSetStatus(queueData.links.length ? sbSummaryText() : 'Queue cleared.');
+      sbRender();
+      return;
+    }
+
+    const stoppedEarly = limited || failedRead || phase !== 'done';
     if (stoppedEarly) {
       sbSaveScan({
         from: from, to: to, phase: phase, nextPage: nextPage,
         coursePages: courseList, courseIdx: courseIdx,
-        udemy: Array.from(udemy.entries()), recentFound: recentFound, at: Date.now()
+        udemy: Array.from(udemy.entries()), recentFound: recentFound,
+        limitKey: limitKey, limitCount: limitCount, at: Date.now()
       });
     } else {
       sbSaveScan(null);
       if (recentFound.length) {
-        sbSaveRecent(recentFound);
+        sbSaveRecent({ from: from, to: to, hashes: recentFound.slice(0, SB_RECENT_N), at: Date.now() });
         log('Saved the newest ' + Math.min(SB_RECENT_N, recentFound.length) + ' links. The next scan stops when it reaches them again.');
       }
     }
+    sbReleaseScanLock();
 
     const found = Array.from(udemy.values());
     const activeElsewhere = sbOthersActive(sbTabId());
@@ -2146,15 +2736,17 @@
       try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
     }
     if (sbHandleLimitHash()) {
+      if (sbHashBusy) { sbRender(); return; }
       sbAfterLimitReturn();
       return;
     }
     const returned = sbHandleHash();
+    if (sbHashBusy) { sbRender(); return; }
     if (!returned && !sbRunning()) {
       resetLog();
       log('Ready. Set the page range and press "Find links".');
       log('Fast mode: StudyBullet page gap ' + (SB_FETCH_GAP_MS / 1000) + 's, Udemy check speed ' + POLL_MS + 'ms, default tabs ' + SB_DEFAULT_TABS + '. Edit the SPEED SETTINGS at the top of the script for your use case.');
-      const pruned = sbPruneDoneQueue();
+      const pruned = sbOthersActive(sbTabId()) ? 0 : sbPruneDoneQueue();
       if (pruned) log('Removed ' + pruned + ' finished link' + (pruned === 1 ? '' : 's') + ' from the saved queue to keep storage small.');
       try {
         const a = JSON.parse(localStorage.getItem(SB_AUDIT_KEY) || 'null');
@@ -2206,6 +2798,7 @@
       if (freshQueue) clearCouponState();
       loadCouponState();
       loadAttemptState();
+      if (queueState) loadPriceState();
       if (freshQueue) resetLog();
       await main();
     } catch (e) {
