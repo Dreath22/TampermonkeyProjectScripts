@@ -29,7 +29,7 @@ A Tampermonkey userscript that reads StudyBullet pages for Udemy course links an
 - Checkout page: checks the total is **0 / Free**, then clicks **Enroll now**.
 - `/cart/success/...` page: the script treats this as a finished transaction.
 - If the coupon does not make the price Free, the script clicks **Remove** on the cart item, marks the link as skipped (not free) and goes to the next link.
-- If a price is not Free/0, it stops on that link and logs a `PROBLEM:` line. It does not download a log file.
+- If a price is not Free/0, it stops on that link and logs a `PROBLEM:` line to the log box and the browser console. It never creates or downloads a log file.
 - Shows a dark log box at the bottom-right corner of the page.
 - Audit: when the queue ends, or when you press **Pause**, the script logs an audit. It shows how many courses were enrolled for free, the original price of those courses and the total saved, and a congratulations line. The last audit is shown again when you open StudyBullet.
 - The audit also shows a link to star the GitHub repo and a note for feedback. Set `DONATE_URL` at the top of the script to add your coffee link.
@@ -90,7 +90,7 @@ The script starts by itself. Do not click anything. Watch the dark box at the bo
 - `Enrollment finished.`
 - `PROBLEM: ...` means the script stopped on that link (for example, the total was not Free).
 
-The same lines also go to the browser console with the prefix `[Auto-Enroller]`. The last 200 lines are saved in `localStorage` under the key `autoEnrollerLog`.
+The same lines also go to the browser console with the prefix `[Auto-Enroller]`. Error lines (`PROBLEM:`, `Error:`, `Unexpected error:`) use `console.error`; other lines use `console.log`. The script does not write or download any log file. The last 200 lines are kept in `localStorage` under the key `autoEnrollerLog`.
 
 ## When it does nothing
 

@@ -119,7 +119,8 @@
     lines.push('[' + time + '] ' + msg);
     if (lines.length > 200) lines = lines.slice(-200);
     try { localStorage.setItem(LOG_KEY, JSON.stringify(lines)); } catch (e) {}
-    console.log(TAG, msg);
+    if (/^(PROBLEM:|Error:|Unexpected error:)/.test(msg)) console.error(TAG, msg);
+    else console.log(TAG, msg);
     renderBox();
   }
 
